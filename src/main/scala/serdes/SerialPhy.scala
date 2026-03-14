@@ -99,7 +99,14 @@ class CreditedSerialPhy(channels: Int, phyParams: SerialPhyParams) extends RawMo
     out_data_async.io.enq_reset := io.inner_reset.asBool
     out_data_async.io.deq_clock := io.outgoing_clock
     out_data_async.io.deq_reset := io.outgoing_reset.asBool
-    val out_credit_async = Module(new AsyncQueue(new Phit(phyParams.phitWidth)))
+    // Depth must hold a full flitBufferSz burst of credit phits:
+    // each flit = flitWidth/phitWidth phits, and flitBufferSz credits can
+    // arrive in a burst when the remote chip issues initial credits.
+    // The enq side runs at incoming_clock while the deq side runs at
+    // inner_clock; if inner_clock << incoming_clock the queue must be deep
+    // enough to absorb the whole burst without blocking in_demux.
+    val creditQueueDepth = 1 << log2Ceil(phyParams.flitBufferSz * phyParams.flitWidth / phyParams.phitWidth)
+    val out_credit_async = Module(new AsyncQueue(new Phit(phyParams.phitWidth), AsyncQueueParams(depth = creditQueueDepth)))
     out_credit_async.io.enq_clock := io.incoming_clock
     out_credit_async.io.enq_reset := io.incoming_reset.asBool
     out_credit_async.io.deq_clock := io.inner_clock

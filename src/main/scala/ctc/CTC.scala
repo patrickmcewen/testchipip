@@ -33,7 +33,9 @@ case class CTCParams(
   size: BigInt = 1024,
   managerBus: Option[TLBusWrapperLocation] = Some(SBUS),
   clientBus: Option[TLBusWrapperLocation] = Some(SBUS),
-  phyFreqMHz: Int = 100
+  phyFreqMHz: Int = 100,
+  phitWidth: Int = CTC.OUTER_WIDTH,
+  flitWidth: Int = CTC.INNER_WIDTH
 )
 
 case object CTCKey extends Field[Option[CTCParams]](None)
@@ -46,7 +48,7 @@ trait CanHavePeripheryCTC { this: BaseSubsystem =>
     case Some(params) => {
 
       val phyParams = CreditedSourceSyncSerialPhyParams(
-        phitWidth = CTC.OUTER_WIDTH,
+        phitWidth = params.phitWidth,
         flitWidth = CTC.INNER_WIDTH,
         freqMHz = params.phyFreqMHz,
         flitBufferSz = 16

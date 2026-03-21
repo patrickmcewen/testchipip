@@ -67,6 +67,7 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
 
   // Core registers
   val len = Reg(UInt(lenLen.W))
+  val ctc_len = Reg(UInt(lenLen.W))
   val a_lg_size = Reg(UInt(8.W))       // lg_size for CTC cmd flit
   val a_source = Reg(UInt(edge.bundle.sourceBits.W))
   val d_lg_size = Reg(UInt(8.W))       // lg_size for TL D-channel ack
@@ -76,6 +77,8 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
   val body = Reg(Vec(nBeatsPerFlit, UInt(dataBits.W)))
   val beat_idx = Reg(UInt(log2Ceil(nBeatsPerFlit + 1).W))
   val remaining_beats = Reg(UInt(16.W))
+  val dbgEnable = PlusArg("ctc_bridge_debug", width = 1, default = 0) =/= 0.U
+  val dbgCycle = RegInit(0.U(64.W))
 
   // Write coalescing registers
   val buf_row = Reg(UInt(tlAddrBits.W))
@@ -134,8 +137,13 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
   ))
   mem.e.ready := false.B
 
+  dbgCycle := dbgCycle + 1.U
+
   // Helper: save pending request and set up flush
   def savePendingAndFlush(): Unit = {
+    when (dbgEnable) {
+      printf(p"[WCTC][FLUSH] cyc=${Hexadecimal(dbgCycle)} op=${mem.a.bits.opcode} addr=${Hexadecimal(mem.a.bits.address)} size=${mem.a.bits.size} src=${mem.a.bits.source} row=${Hexadecimal(buf_row)} mask=${Hexadecimal(buf_mask)}\n")
+    }
     pend_opcode := mem.a.bits.opcode
     pend_addr   := mem.a.bits.address
     pend_source := mem.a.bits.source
@@ -146,6 +154,7 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
     cmd         := CTCCommand.write_req
     addr        := buf_row
     len         := 1.U
+    ctc_len     := 0.U
     a_lg_size   := lgFlitBytes.U
     remaining_beats := 0.U
     state       := s_send_cmd
@@ -157,6 +166,7 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
     val total_beats = total_bytes / beatBytes.U
     val total_flits = (total_bytes + (flitBytes - 1).U) / flitBytes.U
     len := total_flits
+    ctc_len := total_flits - 1.U
     a_lg_size := mem.a.bits.size
     d_lg_size := mem.a.bits.size
     a_source := mem.a.bits.source
@@ -168,6 +178,13 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
     remaining_beats := total_beats - 1.U
     is_flush := false.B
     state := Mux(mem.a.bits.size >= lgBeatBytes.U, s_send_cmd, s_reject)
+    when (dbgEnable) {
+      when (mem.a.bits.opcode === TLMessages.Get) {
+        printf(p"[WCTC][REQ][GET] cyc=${Hexadecimal(dbgCycle)} addr=${Hexadecimal(mem.a.bits.address)} size=${mem.a.bits.size} src=${mem.a.bits.source} flits=${total_flits} beats=${total_beats}\n")
+      } .otherwise {
+        printf(p"[WCTC][REQ][PUT] cyc=${Hexadecimal(dbgCycle)} addr=${Hexadecimal(mem.a.bits.address)} size=${mem.a.bits.size} src=${mem.a.bits.source} flits=${total_flits} beats=${total_beats}\n")
+      }
+    }
   }
 
   // s_idle: accept TL A requests with write coalescing
@@ -186,9 +203,13 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
         a_source := mem.a.bits.source
         when (new_mask === fullMask) {
           // Buffer full: send full-row flit
+          when (dbgEnable) {
+            printf(p"[WCTC][BUF_FULL] cyc=${Hexadecimal(dbgCycle)} row=${Hexadecimal(a_row)} src=${mem.a.bits.source} mask=${Hexadecimal(new_mask)}\n")
+          }
           cmd := CTCCommand.write_req
           addr := a_row
           len := 1.U
+          ctc_len := 0.U
           a_lg_size := lgFlitBytes.U
           d_lg_size := lgBeatBytes.U
           remaining_beats := 0.U
@@ -222,6 +243,10 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
 
   // s_send_cmd: send cmd+addr flit
   when (state === s_send_cmd && io.flit.out.ready) {
+    when (dbgEnable) {
+      printf(p"[WCTC][SEND_CMD] cyc=${Hexadecimal(dbgCycle)} cmd=${cmd} addr=${Hexadecimal(addr)} len=${len} src=${a_source} flush=${is_flush}\n")
+      assert(len =/= 0.U, "WideCTC attempted to send a zero-length command")
+    }
     state := Mux(cmd === CTCCommand.read_req, s_recv_ack,
       Mux(remaining_beats === 0.U || beat_idx >= nBeatsPerFlit.U, s_w_send, s_w_collect))
   }
@@ -238,6 +263,9 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
 
   // s_w_send: send data flit
   when (state === s_w_send && io.flit.out.ready) {
+    when (dbgEnable && (beat_idx === 0.U || len === 1.U)) {
+      printf(p"[WCTC][WRITE_DATA] cyc=${Hexadecimal(dbgCycle)} beat=${beat_idx} len=${len} src=${a_source}\n")
+    }
     len := len - 1.U
     when (len === 1.U) {
       state := s_recv_ack
@@ -250,6 +278,12 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
 
   // s_recv_ack: receive ack flit from peer
   when (state === s_recv_ack && io.flit.in.valid) {
+    when (dbgEnable) {
+      val ack_cmd = Mux(cmd === CTCCommand.read_req, CTCCommand.read_ack, CTCCommand.write_ack)
+      assert(io.flit.in.bits.flit(lenLen - 1, 0) === ctc_len, "WideCTC mismatch in CTC length")
+      assert(io.flit.in.bits.flit(cmdLen + lenLen - 1, lenLen) === ack_cmd, "WideCTC mismatch in CTC command")
+      printf(p"[WCTC][RECV_ACK] cyc=${Hexadecimal(dbgCycle)} cmd=${cmd} addr=${Hexadecimal(addr)} len=${len} src=${a_source}\n")
+    }
     state := Mux(cmd === CTCCommand.read_req, s_r_recv_data, s_w_ack)
   }
 
@@ -257,11 +291,17 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
   when (state === s_w_ack) {
     when (is_flush) {
       // Flush complete — no D ack needed (earlier Puts already acked)
+      when (dbgEnable) {
+        printf(p"[WCTC][FLUSH_DONE] cyc=${Hexadecimal(dbgCycle)} row=${Hexadecimal(buf_row)} pending=${has_pending}\n")
+      }
       buf_mask := 0.U
       body.foreach(_ := 0.U)
       state := Mux(has_pending, s_replay, s_idle)
     } .elsewhen (mem.d.ready) {
       // Coalesced or multi-beat write complete — ack the triggering Put
+      when (dbgEnable) {
+        printf(p"[WCTC][TL_D][WRITE_ACK] cyc=${Hexadecimal(dbgCycle)} src=${a_source} len=${len} row=${Hexadecimal(buf_row)}\n")
+      }
       buf_mask := 0.U
       state := s_idle
     }
@@ -269,6 +309,9 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
 
   // s_replay: re-process saved pending request after flush
   when (state === s_replay) {
+    when (dbgEnable) {
+      printf(p"[WCTC][REPLAY] cyc=${Hexadecimal(dbgCycle)} pending_opcode=${pend_opcode} pending_addr=${Hexadecimal(pend_addr)} pending_src=${pend_source} flush=${is_flush}\n")
+    }
     has_pending := false.B
     val p_row = Cat(pend_addr(tlAddrBits-1, lgFlitBytes), 0.U(lgFlitBytes.W))
     val p_word = pend_addr(lgFlitBytes-1, lgBeatBytes)
@@ -289,6 +332,7 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
       val total_beats = total_bytes / beatBytes.U
       val total_flits = (total_bytes + (flitBytes - 1).U) / flitBytes.U
       len := total_flits
+      ctc_len := total_flits - 1.U
       a_lg_size := pend_size
       d_lg_size := pend_size
       a_source := pend_source
@@ -305,6 +349,7 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
       val total_beats = total_bytes / beatBytes.U
       val total_flits = (total_bytes + (flitBytes - 1).U) / flitBytes.U
       len := total_flits
+      ctc_len := total_flits - 1.U
       a_lg_size := pend_size
       d_lg_size := pend_size
       a_source := pend_source
@@ -321,6 +366,9 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
 
   // s_r_recv_data: receive data flit for reads
   when (state === s_r_recv_data && io.flit.in.valid) {
+    when (dbgEnable) {
+      printf(p"[WCTC][READ_DATA] cyc=${Hexadecimal(dbgCycle)} addr=${Hexadecimal(addr)} beat_idx=${beat_idx} src=${a_source}\n")
+    }
     body := io.flit.in.bits.flit.asTypeOf(body)
     beat_idx := 0.U
     len := len - 1.U
@@ -329,6 +377,9 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
 
   // s_r_send: send TL D-channel read data (one beat at a time)
   when (state === s_r_send && mem.d.ready) {
+    when (dbgEnable && (beat_idx === 0.U || remaining_beats === 1.U)) {
+      printf(p"[WCTC][TL_D][READ_ACK] cyc=${Hexadecimal(dbgCycle)} src=${a_source} len=${len} row=${Hexadecimal(addr)}\n")
+    }
     beat_idx := beat_idx + 1.U
     remaining_beats := remaining_beats - 1.U
     when (remaining_beats === 0.U) {
@@ -340,6 +391,9 @@ class WideTileLinkToCTCModule(outer: WideTileLinkToCTC) extends LazyModuleImp(ou
 
   // s_reject: sub-word transaction
   when (state === s_reject && mem.d.ready) {
+    when (dbgEnable) {
+      printf(p"[WCTC][REJECT] cyc=${Hexadecimal(dbgCycle)} addr=${Hexadecimal(addr)} src=${a_source} size=${mem.a.bits.size}\n")
+    }
     state := s_idle
   }
 }
@@ -382,6 +436,8 @@ class WideCTCToTileLinkModule(outer: WideCTCToTileLink) extends LazyModuleImp(ou
   val body = Reg(Vec(nBeatsPerFlit, UInt(dataBits.W)))
   val beat_idx = Reg(UInt(log2Ceil(nBeatsPerFlit + 1).W))
   val ack = Reg(Bool())                  // ack flit sent?
+  val dbgEnable = PlusArg("ctc_bridge_debug", width = 1, default = 0) =/= 0.U
+  val dbgCycle = RegInit(0.U(64.W))
 
   val (s_cmd :: s_r_req :: s_r_data :: s_send_ack ::
        s_r_body :: s_w_body :: s_w_data :: s_w_wait :: Nil) = Enum(8)
@@ -411,12 +467,20 @@ class WideCTCToTileLinkModule(outer: WideCTCToTileLink) extends LazyModuleImp(ou
   mem.a.bits := Mux(state === s_r_req, tl_read_req, tl_write_req)
   mem.b.ready := false.B
   mem.c.valid := false.B
-  mem.d.ready := state.isOneOf(s_r_data, s_w_wait)
+  mem.d.ready := state.isOneOf(s_r_data, s_w_data, s_w_wait)
   mem.e.valid := false.B
+
+  dbgCycle := dbgCycle + 1.U
 
   // s_cmd: receive cmd+addr flit
   when (state === s_cmd && io.flit.in.valid) {
     val flit = io.flit.in.bits.flit
+    when (dbgEnable) {
+      printf(p"[WCTC][RX_CMD] cyc=${Hexadecimal(dbgCycle)} cmd=${flit(cmdLen - 1, 0)} addr=${Hexadecimal(flit(addrLen + lenLen + cmdLen - 1, lenLen + cmdLen))} len=${flit(lenLen + cmdLen - 1, cmdLen) + 1.U} lg=${flit(addrLen + lenLen + cmdLen + 3, addrLen + lenLen + cmdLen)}\n")
+      assert(flit(cmdLen - 1, 0) === CTCCommand.read_req || flit(cmdLen - 1, 0) === CTCCommand.write_req,
+        "WideCTC received an invalid command")
+      assert(flit(lenLen + cmdLen - 1, cmdLen) =/= 0.U, "WideCTC received zero-length CTC command")
+    }
     cmd := flit(cmdLen - 1, 0)
     len := flit(lenLen + cmdLen - 1, cmdLen) + 1.U
     ctc_len := flit(lenLen + cmdLen - 1, cmdLen)
@@ -432,11 +496,17 @@ class WideCTCToTileLinkModule(outer: WideCTCToTileLink) extends LazyModuleImp(ou
   // ---- Read path ----
   // s_r_req: issue TL Get for current beat
   when (state === s_r_req && mem.a.ready) {
+    when (dbgEnable) {
+      printf(p"[WCTC][TL_A][GET] cyc=${Hexadecimal(dbgCycle)} addr=${Hexadecimal(aligned_tladdr)} beat_idx=${beat_idx} cmd=${cmd}\n")
+    }
     state := s_r_data
   }
 
   // s_r_data: receive TL D data, store in body
   when (state === s_r_data && mem.d.valid) {
+    when (dbgEnable && (beat_idx === 0.U || beat_idx === (nBeatsPerFlit - 1).U)) {
+      printf(p"[WCTC][TL_D][GET_DATA] cyc=${Hexadecimal(dbgCycle)} addr=${Hexadecimal(tladdr)} beat_idx=${beat_idx} data=${Hexadecimal(mem.d.bits.data)}\n")
+    }
     body(beat_idx) := mem.d.bits.data
     when (beat_idx === (nBeatsPerFlit - 1).U) {
       beat_idx := 0.U
@@ -450,12 +520,19 @@ class WideCTCToTileLinkModule(outer: WideCTCToTileLink) extends LazyModuleImp(ou
 
   // s_send_ack: send ack flit (once, before first data flit)
   when (state === s_send_ack && io.flit.out.ready) {
+    when (dbgEnable) {
+      printf(p"[WCTC][SEND_ACK] cyc=${Hexadecimal(dbgCycle)} cmd=${cmd} addr=${Hexadecimal(addr)} len=${len} ctc_len=${ctc_len}\n")
+      assert(ack_flit(cmdLen - 1, 0) === ack_cmd, "WideCTC ack flit command mismatch")
+    }
     ack := true.B
     state := Mux(cmd === CTCCommand.read_req, s_r_body, s_cmd)
   }
 
   // s_r_body: send data flit to peer
   when (state === s_r_body && io.flit.out.ready) {
+    when (dbgEnable && (len === 1.U || len === ctc_len + 1.U)) {
+      printf(p"[WCTC][RX_DATA] cyc=${Hexadecimal(dbgCycle)} addr=${Hexadecimal(addr)} len=${len} ctc_len=${ctc_len}\n")
+    }
     len := len - 1.U
     when (len === 1.U) {
       state := s_cmd
@@ -466,21 +543,49 @@ class WideCTCToTileLinkModule(outer: WideCTCToTileLink) extends LazyModuleImp(ou
     }
   }
 
-  // ---- Write path ----
+  // ---- Write path (pipelined) ----
   // s_w_body: receive data flit from peer
   when (state === s_w_body && io.flit.in.valid) {
+    when (dbgEnable) {
+      printf(p"[WCTC][RX_WDATA] cyc=${Hexadecimal(dbgCycle)} addr=${Hexadecimal(addr)} len=${len} ctc_len=${ctc_len}\n")
+    }
     body := io.flit.in.bits.flit.asTypeOf(body)
     beat_idx := 0.U
     state := s_w_data
   }
 
-  // s_w_data: issue TL Put for current beat
-  when (state === s_w_data && mem.a.ready) {
-    state := s_w_wait
+  // s_w_data: issue TL Put and handle ack in same state.
+  // If ack arrives same cycle as Put fires, advance immediately (1 cycle total).
+  when (state === s_w_data) {
+    when (mem.a.ready) {
+      when (dbgEnable) {
+        printf(p"[WCTC][TL_A][PUT] cyc=${Hexadecimal(dbgCycle)} addr=${Hexadecimal(aligned_tladdr)} beat_idx=${beat_idx} data=${Hexadecimal(body(beat_idx))}\n")
+      }
+      when (mem.d.valid) {
+        // Same-cycle ack: advance immediately without going through s_w_wait.
+        when (beat_idx === (nBeatsPerFlit - 1).U) {
+          len := len - 1.U
+          when (len === 1.U) {
+            state := s_send_ack
+          } .otherwise {
+            state := s_w_body
+          }
+        } .otherwise {
+          beat_idx := beat_idx + 1.U
+          tladdr := tladdr + beatBytes.U
+          // stay in s_w_data for next beat
+        }
+      } .otherwise {
+        state := s_w_wait  // ack not yet available, wait
+      }
+    }
   }
 
-  // s_w_wait: wait for TL D ack
+  // s_w_wait: fallback if ack didn't arrive in same cycle as Put
   when (state === s_w_wait && mem.d.valid) {
+    when (dbgEnable) {
+      printf(p"[WCTC][TL_D][PUT_ACK] cyc=${Hexadecimal(dbgCycle)} addr=${Hexadecimal(tladdr)} beat_idx=${beat_idx} len=${len} ctc_len=${ctc_len}\n")
+    }
     when (beat_idx === (nBeatsPerFlit - 1).U) {
       len := len - 1.U
       when (len === 1.U) {

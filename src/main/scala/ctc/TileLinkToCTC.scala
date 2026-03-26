@@ -13,7 +13,7 @@ import org.chipsalliance.cde.config.{Parameters, Field}
 // to outer: sends read and write requests in CTC
 // from outer: receives read and write responses in CTC
 // to inner: sends read and write responses in TL
-class TileLinkToCTC(sinkIds: Int = 1, val beatBytes: Int = 8, baseAddr: BigInt = 0, size: BigInt = 1024, val maxBeats: Int = 4)
+class TileLinkToCTC(sinkIds: Int = 1, val beatBytes: Int = 8, baseAddr: BigInt = 0, size: BigInt = 1024, val maxBeats: Int = 4, val flitWidth: Int = CTC.INNER_WIDTH)
                   (implicit p: Parameters) extends LazyModule {
   val addrSet = AddressSet(baseAddr, size - 1)
   val node = TLManagerNode(Seq(TLSlavePortParameters.v1(
@@ -31,8 +31,9 @@ class TileLinkToCTC(sinkIds: Int = 1, val beatBytes: Int = 8, baseAddr: BigInt =
 }
 
 class TileLinkToCTCModule(outer: TileLinkToCTC) extends LazyModuleImp(outer) {
+  val flitWidth = outer.flitWidth
   val io = IO(new Bundle {
-    val flit = new DecoupledFlitIO(CTC.INNER_WIDTH)
+    val flit = new DecoupledFlitIO(flitWidth)
   })
 
   val (mem, edge) = outer.node.in(0)
@@ -45,9 +46,9 @@ class TileLinkToCTCModule(outer: TileLinkToCTC) extends LazyModuleImp(outer) {
   val dataBits = mem.params.dataBits
   val beatBytes = dataBits / 8
   assert(beatBytes == outer.beatBytes, "Beat bytes mismatch")
-  val nChunksPerBeat = dataBits / CTC.INNER_WIDTH
+  val nChunksPerBeat = dataBits / flitWidth
   val byteAddrBits = log2Ceil(beatBytes)
-  val nChunksPerWord = wordLen / CTC.INNER_WIDTH
+  val nChunksPerWord = Math.max(1, wordLen / flitWidth)
 
   val len = Reg(UInt(lenLen.W))
   val ctc_len = Reg(UInt(lenLen.W))
@@ -56,7 +57,7 @@ class TileLinkToCTCModule(outer: TileLinkToCTC) extends LazyModuleImp(outer) {
   dontTouch(a_lg_size)
   val cmd = Reg(UInt(cmdLen.W))
   val addr = Reg(UInt(wordLen.W))
-  val body = Reg(Vec(nChunksPerBeat, UInt(CTC.INNER_WIDTH.W)))
+  val body = Reg(Vec(nChunksPerBeat, UInt(flitWidth.W)))
   val dbgEnable = PlusArg("ctc_bridge_debug", width = 1, default = 0) =/= 0.U
   val dbgCycle = RegInit(0.U(64.W))
 
@@ -64,13 +65,14 @@ class TileLinkToCTCModule(outer: TileLinkToCTC) extends LazyModuleImp(outer) {
   val (s_idle :: s_send_cmd :: s_send_addr :: s_recv_cmd:: s_recv_addr :: 
     s_r_body :: s_r_ack :: s_w_req :: s_w_body :: s_w_ack ::s_reject :: Nil) = Enum(11)
   val state = RegInit(s_idle)
-  val idx = Reg(UInt(log2Up(Math.max(nChunksPerBeat, nChunksPerWord)).W))
+  val idx = Reg(UInt(Math.max(1, log2Up(Math.max(nChunksPerBeat, nChunksPerWord))).W))
 
   // state-driven signals
   io.flit.in.ready := state.isOneOf(s_r_body, s_recv_cmd, s_recv_addr)
   io.flit.out.valid:= state.isOneOf(s_send_cmd, s_send_addr, s_w_body)
+  val addrFlit = if (flitWidth <= wordLen) addr(flitWidth - 1, 0) else Cat(0.U((flitWidth - wordLen).W), addr)
   val out_bits = Mux(state === s_send_cmd, Cat(cmd, len - 1.U),
-    Mux(state === s_send_addr, addr(CTC.INNER_WIDTH - 1, 0), body(idx)))
+    Mux(state === s_send_addr, addrFlit, body(idx)))
   io.flit.out.bits := out_bits.asTypeOf(io.flit.out.bits)
 
   val tl_write_ack = edge.AccessAck(a_source, a_lg_size)
@@ -85,7 +87,7 @@ class TileLinkToCTCModule(outer: TileLinkToCTC) extends LazyModuleImp(outer) {
 
   dbgCycle := dbgCycle + 1.U
 
-  val reqLen = (1.U << mem.a.bits.size) / CTC.INNER_WIDTH_BYTES.U
+  val reqLen = (1.U << mem.a.bits.size) / (flitWidth / 8).U
   val reqCmd = Mux(mem.a.bits.opcode === TLMessages.Get, CTCCommand.read_req, CTCCommand.write_req)
 
   when (dbgEnable && state === s_idle && mem.a.valid && mem.a.ready) {
@@ -98,8 +100,8 @@ class TileLinkToCTCModule(outer: TileLinkToCTC) extends LazyModuleImp(outer) {
 
 
   when (state === s_idle && mem.a.valid) {
-    len := (1.U << mem.a.bits.size) / CTC.INNER_WIDTH_BYTES.U
-    ctc_len := (1.U << mem.a.bits.size) / CTC.INNER_WIDTH_BYTES.U
+    len := (1.U << mem.a.bits.size) / (flitWidth / 8).U
+    ctc_len := (1.U << mem.a.bits.size) / (flitWidth / 8).U
     a_lg_size := mem.a.bits.size
     a_source := mem.a.bits.source
     cmd := Mux(mem.a.bits.opcode === TLMessages.Get, CTCCommand.read_req, CTCCommand.write_req)
@@ -120,7 +122,7 @@ class TileLinkToCTCModule(outer: TileLinkToCTC) extends LazyModuleImp(outer) {
   }
 
   when (state === s_send_addr && io.flit.out.ready) {
-    addr := (addr >> CTC.INNER_WIDTH) 
+    addr := (addr >> flitWidth)
     idx := idx + 1.U
     when (idx === (nChunksPerWord - 1).U) {
       idx := 0.U

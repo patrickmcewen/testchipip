@@ -35,7 +35,8 @@ case class CTCParams(
   clientBus: Option[TLBusWrapperLocation] = Some(SBUS),
   phyFreqMHz: Int = 100,
   phitWidth: Int = CTC.OUTER_WIDTH,
-  flitWidth: Int = CTC.INNER_WIDTH
+  flitWidth: Int = CTC.INNER_WIDTH,
+  maxBeats: Int = 4              // max TL beats per CTC transfer (default preserves existing behaviour)
 )
 
 case object CTCKey extends Field[Option[CTCParams]](None)
@@ -49,7 +50,7 @@ trait CanHavePeripheryCTC { this: BaseSubsystem =>
 
       val phyParams = CreditedSourceSyncSerialPhyParams(
         phitWidth = params.phitWidth,
-        flitWidth = CTC.INNER_WIDTH,
+        flitWidth = params.flitWidth,
         freqMHz = params.phyFreqMHz,
         flitBufferSz = 16
       )
@@ -69,15 +70,15 @@ trait CanHavePeripheryCTC { this: BaseSubsystem =>
 
 
       // slave
-      val ctc2tl = ctc_domain { LazyModule(new CTCToTileLink()(p)) }
+      val ctc2tl = ctc_domain { LazyModule(new CTCToTileLink(flitWidth=params.flitWidth)(p)) }
       // master
-      val tl2ctc = ctc_domain { LazyModule(new TileLinkToCTC(baseAddr=params.address, size=params.size)(p)) }
+      val tl2ctc = ctc_domain { LazyModule(new TileLinkToCTC(baseAddr=params.address, size=params.size, maxBeats=params.maxBeats, flitWidth=params.flitWidth)(p)) }
 
       slave_bus.coupleTo(portName) { tl2ctc.node := TLBuffer() := _ }
       master_bus.coupleFrom(portName) { _ := TLBuffer() := ctc2tl.node }
       
       // If we provide a clock, generate a clock domain for the outgoing clock
-      val serial_tl_clock_freqMHz = CreditedSourceSyncSerialPhyParams().freqMHz
+      val serial_tl_clock_freqMHz = phyParams.freqMHz
       val serial_tl_clock_node = ctc_domain { ClockSinkNode(Seq(ClockSinkParameters(take=Some(ClockParameters(serial_tl_clock_freqMHz))))) }
       serial_tl_clock_node := ClockGroup()(p, ValName(s"${ctc_name}_clock")) := allClockGroupsNode
 

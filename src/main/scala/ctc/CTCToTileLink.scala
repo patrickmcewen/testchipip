@@ -13,7 +13,7 @@ import org.chipsalliance.cde.config.{Parameters, Field}
 // to inner: sends read and write requests in TL
 // from inner: receives read and write responses in TL
 // to outer: sends read and write responses in CTC
-class CTCToTileLink(sourceIds: Int = 1)(implicit p: Parameters) extends LazyModule {
+class CTCToTileLink(sourceIds: Int = 1, val flitWidth: Int = CTC.INNER_WIDTH)(implicit p: Parameters) extends LazyModule {
   val node = TLClientNode(Seq(TLMasterPortParameters.v1(Seq(TLClientParameters(
     name = "ctc", sourceId = IdRange(0, sourceIds))))))
 
@@ -21,10 +21,11 @@ class CTCToTileLink(sourceIds: Int = 1)(implicit p: Parameters) extends LazyModu
 }
 
 class CTCToTileLinkModule(outer: CTCToTileLink) extends LazyModuleImp(outer) {
+  val flitWidth = outer.flitWidth
   val io = IO(new Bundle {
-    val flit = new DecoupledFlitIO(CTC.INNER_WIDTH)
+    val flit = new DecoupledFlitIO(flitWidth)
   })
-  
+
   val (mem, edge) = outer.node.out(0)
   require (edge.manager.minLatency > 0)
 
@@ -33,17 +34,17 @@ class CTCToTileLinkModule(outer: CTCToTileLink) extends LazyModuleImp(outer) {
   val lenLen = 16
   val wordLen = 64
   val pAddrBits = edge.bundle.addressBits
-  val nChunksPerWord = wordLen / CTC.INNER_WIDTH
+  val nChunksPerWord = Math.max(1, wordLen / flitWidth)
   val dataBits = mem.params.dataBits
   val beatBytes = dataBits / 8
-  val nChunksPerBeat = dataBits / CTC.INNER_WIDTH
+  val nChunksPerBeat = dataBits / flitWidth
 
   val len = Reg(UInt(lenLen.W))
   val ctc_len = Reg(UInt(lenLen.W))
   val cmd = Reg(UInt(cmdLen.W))
   val addr = Reg(UInt(wordLen.W))
   val tladdr = Reg(UInt(wordLen.W))
-  val body = Reg(Vec(nChunksPerBeat, UInt(CTC.INNER_WIDTH.W)))
+  val body = Reg(Vec(nChunksPerBeat, UInt(flitWidth.W)))
   val ack = Reg(Bool())
 
   val next_tl_addr = tladdr + beatBytes.U
@@ -58,14 +59,15 @@ class CTCToTileLinkModule(outer: CTCToTileLink) extends LazyModuleImp(outer) {
   val (s_cmd :: s_addr :: s_r_req :: s_r_data :: s_send_ack :: s_send_addr :: s_r_body ::
     s_w_body :: s_w_data :: s_w_wait :: Nil) = Enum(10)
   val state = RegInit(s_cmd)
-  val idx = Reg(UInt(log2Up(Math.max(nChunksPerBeat, nChunksPerWord)).W))
+  val idx = Reg(UInt(Math.max(1, log2Up(Math.max(nChunksPerBeat, nChunksPerWord))).W))
 
   // state-driven signals
   io.flit.in.ready := state.isOneOf(s_cmd, s_addr, s_w_body)
   io.flit.out.valid := state.isOneOf(s_send_ack, s_send_addr, s_r_body)
+  val addrFlit = if (flitWidth <= wordLen) addr(flitWidth - 1, 0) else Cat(0.U((flitWidth - wordLen).W), addr)
   val out_bits = Mux(state === s_send_ack && cmd === CTCCommand.read_req, Cat(CTCCommand.read_ack, ctc_len), // read ack header
                   Mux(state === s_send_ack && cmd === CTCCommand.write_req, Cat(CTCCommand.write_ack, ctc_len), // write ack header
-                  Mux(state === s_send_addr, addr(CTC.INNER_WIDTH - 1, 0), // send address header
+                  Mux(state === s_send_addr, addrFlit, // send address header
                   body(idx)))) // data flit
   io.flit.out.bits := out_bits.asTypeOf(io.flit.out.bits)
 
@@ -89,7 +91,7 @@ class CTCToTileLinkModule(outer: CTCToTileLink) extends LazyModuleImp(outer) {
 
   when (state === s_addr && io.flit.in.valid) {
     // older flits are at higher indices
-    addr := addr | (io.flit.in.bits.flit << (idx * CTC.INNER_WIDTH.U))
+    addr := addr | (io.flit.in.bits.flit(Math.min(flitWidth, wordLen) - 1, 0) << (idx * flitWidth.U))
     idx := idx + 1.U
     when (idx === (nChunksPerWord - 1).U) {
       idx := 0.U
@@ -123,7 +125,7 @@ class CTCToTileLinkModule(outer: CTCToTileLink) extends LazyModuleImp(outer) {
   // send the address header to outer CTC
   when (state === s_send_addr && io.flit.out.ready) {
     idx := idx + 1.U
-    addr := addr >> CTC.INNER_WIDTH.U
+    addr := addr >> flitWidth.U
     when (idx === (nChunksPerWord - 1).U) {
       state := Mux(cmd === CTCCommand.read_req, s_r_body, s_cmd)
     }
